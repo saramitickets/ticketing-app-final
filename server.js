@@ -66,6 +66,8 @@ const EVENT_CONFIGS = {
         // From this moment (Nairobi time) the early prices end and everyone pays one price.
         // Change the time in Render with MASS_PRICE_CHANGE_AT if needed, e.g. 2026-11-27T12:00:00+03:00
         priceChange: { at: process.env.MASS_PRICE_CHANGE_AT || '2026-11-27T12:00:00+03:00', tiers: { LATE: 1500 } },
+        // The event is over: no new bookings or RSVPs after this moment
+        salesCloseAt: '2026-11-28T00:00:00+03:00',
         maxQty: 10,
         invite: {
             codeEnv: 'MASS_INDUCTION_INVITE_CODE',                       // set this in Render
@@ -134,6 +136,7 @@ function currentTiers(config) {
     if (pc && pc.at && Date.now() >= Date.parse(pc.at)) return pc.tiers;
     return config.tiers || {};
 }
+const salesClosed = (config) => !!(config.salesCloseAt && Date.now() >= Date.parse(config.salesCloseAt));
 const earlyPricesEnded = (config) => !!(config.priceChange && Date.now() >= Date.parse(config.priceChange.at));
 
 // "2 × VIP · 3 × Children" for bookings that mix ticket types
@@ -689,6 +692,7 @@ app.get('/api/pricing/:eventId', (req, res) => {
         success: true,
         serverTime: new Date().toISOString(),
         earlyEnded: earlyPricesEnded(config),
+        salesClosed: salesClosed(config),
         priceChangeAt: config.priceChange?.at || null,
         tiers: Object.keys(tiers).map(t => ({ code: t, label: tierLabel(t), price: tiers[t] })),
         laterTiers: config.priceChange && !earlyPricesEnded(config) ? Object.keys(config.priceChange.tiers).map(t => ({ code: t, label: tierLabel(t), price: config.priceChange.tiers[t] })) : []
@@ -707,6 +711,7 @@ app.post('/api/create-order', async (req, res) => {
     const config = findEvent(body.eventId);
     if (!config) return res.status(400).json({ success: false, error: 'Unknown event.' });
 
+    if (salesClosed(config)) return res.status(400).json({ success: false, error: 'SALES_CLOSED', message: 'Ticket sales for this event have closed.' });
     const maxQty = config.maxQty || 10;
     const tiersNow = currentTiers(config);   // prices that apply at this moment
     let tier, qty, amount, ticketItems = null;
@@ -863,6 +868,7 @@ app.post('/api/rsvp', async (req, res) => {
     const body = req.body || {};
     const eventId = body.eventId;
     const config = findEvent(eventId);
+    if (config && salesClosed(config)) return res.status(400).json({ success: false, error: 'SALES_CLOSED', message: 'RSVPs for this event have closed.' });
     if (!inviteCodeOk(config, body.inviteCode)) {
         return res.status(403).json({ success: false, error: 'INVALID_INVITE', message: 'This invite link is not valid.' });
     }
