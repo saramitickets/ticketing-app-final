@@ -99,6 +99,7 @@ const EVENT_CONFIGS = {
         },
         // One booking can mix these. Prices are set here on the server only.
         clientKeyEnv: 'SAMIA_CLIENT_KEY',    // organisers' read-only code (5th Wheel Conservatoire)
+        salesCloseAt: '2026-12-23T00:00:00+03:00',   // no new bookings after the event day
         tiers: { CHILDREN: 200, REGULAR: 500, VIP: 1000 },
         maxQty: 20
     },
