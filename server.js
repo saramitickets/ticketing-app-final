@@ -1039,10 +1039,10 @@ app.delete('/api/invite-list/:id', requireAdmin, async (req, res) => {
 // ─── MANUAL TICKET CREATION (ADMIN ONLY) ───
 // ─── DOOR LIST (ADMIN): invited guests checked in by name, no email or QR is sent ───
 // Body: { eventId, guests: [{ name, club, position, seats, phone }] }
-app.post('/api/door-list', requireAdmin, async (req, res) => {
-    const b = req.body || {};
-    if (!findEvent(b.eventId)) return res.status(400).json({ success: false, error: 'Unknown event.' });
-    const config = getEventConfig(b.eventId);
+// Adds names to an event's door list (no email or QR). source: 'ADMIN' or 'ORGANISER'
+async function addToDoorList(eventId, guestsIn, source, res) {
+    const config = getEventConfig(eventId);
+    const b = { eventId, guests: guestsIn };
     const list = Array.isArray(b.guests) ? b.guests.slice(0, 600) : [];
     const rows = list.map(g => ({
         name: clean(g?.name, 80),
@@ -1067,7 +1067,7 @@ app.post('/api/door-list', requireAdmin, async (req, res) => {
                 amount: 0, quantity: g.seats, packageTier: 'INVITED', position: g.position,
                 dietaryPreference: 'None', clubName: g.club || 'N/A',
                 eventName: config.title, eventId: b.eventId,
-                status: 'PAID', paymentMethod: 'DOOR_LIST', mpesaReceipt: 'N/A',
+                status: 'PAID', paymentMethod: 'DOOR_LIST', mpesaReceipt: source === 'ORGANISER' ? 'ORGANISER' : 'N/A',
                 emailStatus: 'NOT_SENT', attended: false, createdAt: now, updatedAt: now
             })));
             if (error) throw error;
@@ -1076,6 +1076,41 @@ app.post('/api/door-list', requireAdmin, async (req, res) => {
     } catch (err) {
         console.error('[DOOR LIST ERROR]', err.message);
         res.status(500).json({ success: false, error: 'Could not save the door list.' });
+    }
+}
+
+app.post('/api/door-list', requireAdmin, async (req, res) => {
+    const b = req.body || {};
+    if (!findEvent(b.eventId)) return res.status(400).json({ success: false, error: 'Unknown event.' });
+    return addToDoorList(b.eventId, b.guests, 'ADMIN', res);
+});
+
+// ─── ORGANISERS: add or remove their own door-list guests (their access code decides the event) ───
+app.post('/api/client-door-list', async (req, res) => {
+    const eventId = eventForClientCode(req.get('x-client-key'), req.query.eventId);
+    if (!eventId) return res.status(401).json({ success: false, error: 'Wrong access code.' });
+    if (salesClosed(getEventConfig(eventId))) return res.status(400).json({ success: false, error: 'This event has ended, so guests can no longer be added.' });
+    const guestsIn = Array.isArray(req.body?.guests) ? req.body.guests.slice(0, 100) : [];
+    return addToDoorList(eventId, guestsIn, 'ORGANISER', res);
+});
+
+app.delete('/api/client-door-list/:id', async (req, res) => {
+    const eventId = eventForClientCode(req.get('x-client-key'), req.query.eventId);
+    if (!eventId) return res.status(401).json({ success: false, error: 'Wrong access code.' });
+    if (!isUuid(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid ID' });
+    try {
+        const { data: o, error } = await supabase.from('orders').select('id, eventId, paymentMethod, mpesaReceipt, attended').eq('id', req.params.id).single();
+        if (error || !o) return res.status(404).json({ success: false, error: 'Guest not found.' });
+        // Organisers may only remove guests they added themselves, and only before they arrive
+        if (o.eventId !== eventId || o.paymentMethod !== 'DOOR_LIST' || o.mpesaReceipt !== 'ORGANISER')
+            return res.status(403).json({ success: false, error: 'Only guests added by the organisers can be removed here.' });
+        if (o.attended) return res.status(400).json({ success: false, error: 'This guest has already arrived, so they can’t be removed.' });
+        const { error: e2 } = await supabase.from('orders').delete().eq('id', o.id);
+        if (e2) throw e2;
+        res.json({ success: true });
+    } catch (err) {
+        console.error('[CLIENT DOOR LIST DELETE]', err.message);
+        res.status(500).json({ success: false, error: 'Could not remove the guest.' });
     }
 });
 
@@ -1410,6 +1445,7 @@ function publicEventInfo(eventId) {
         date: d.date, time: d.time, venue: d.venue, area: d.area || '', start: d.start || null,
         hasInvites: !!c.invite,
         showDiet: !!c.showDiet,
+        salesClosed: salesClosed(c),
         tiers: Object.entries({ ...(c.tiers || {}), ...(c.priceChange?.tiers || {}) }).map(([t, p]) => ({ code: t, label: tierLabel(t), price: p }))
     };
 }
@@ -1419,7 +1455,7 @@ app.get('/api/client-registry', async (req, res) => {
     if (!eventId) return res.status(401).json({ success: false, message: 'Wrong access code.' });
     try {
         const { data, error } = await supabase.from('orders')
-            .select('id, payerName, clubName, position, packageTier, ticketItems, paymentMethod, quantity, amount, dietaryPreference, attended, checkInTime, tentative, createdAt, updatedAt')
+            .select('id, payerName, clubName, position, packageTier, ticketItems, paymentMethod, mpesaReceipt, quantity, amount, dietaryPreference, attended, checkInTime, tentative, createdAt, updatedAt')
             .eq('eventId', eventId).eq('status', 'PAID')
             .order('createdAt', { ascending: false });
         if (error) throw error;
@@ -1439,6 +1475,8 @@ app.get('/api/client-registry', async (req, res) => {
                     position: g.position || '',
                     kind,
                     doorList: g.paymentMethod === 'DOOR_LIST',
+                    byOrganiser: g.paymentMethod === 'DOOR_LIST' && g.mpesaReceipt === 'ORGANISER',
+                    removableId: g.paymentMethod === 'DOOR_LIST' && g.mpesaReceipt === 'ORGANISER' && !g.attended ? g.id : null,
                     tentative: !!g.tentative && !g.attended,
                     ticket: itemsSummary(g.ticketItems) || tierLabel(g.packageTier),
                     items,
